@@ -1165,6 +1165,15 @@ Symbol *Funcdata::linkSymbol(Varnode *vn)
   if (sym != (Symbol *)0) return sym; // Symbol already assigned
 
   Address usepoint = vn->getUsePoint(*this);
+
+  // For address-tied Varnodes, match purely based on storage location. But,
+  // for stack variables, the usepoint differentiates between different
+  // variables with disjoint lifespans sharing stack storage.
+  AddrSpace *stackSpace = localmap->getSpaceId();
+  bool isOnStack = (stackSpace != (AddrSpace *)0) && (vn->getSpace() == stackSpace);
+  if (vn->isAddrTied() && !isOnStack)
+      usepoint = Address();
+
   // Find any entry overlapping base address
   entry = localmap->queryProperties(vn->getAddr(), 1, usepoint, fl);
   if (entry != (SymbolEntry *) 0) {
@@ -1172,8 +1181,6 @@ Symbol *Funcdata::linkSymbol(Varnode *vn)
   }
   else {			// Must create a symbol entry
     if (!vn->isPersist()) {	// Only create local symbol
-      if (vn->isAddrTied())
-	usepoint = Address();
       entry = localmap->addSymbol("", high->getType(), vn->getAddr(), usepoint);
       sym = entry->getSymbol();
       vn->setSymbolEntry(entry);

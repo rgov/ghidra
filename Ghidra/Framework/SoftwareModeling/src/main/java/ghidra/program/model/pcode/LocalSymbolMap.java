@@ -194,7 +194,7 @@ public class LocalSymbolMap {
 			else {
 				Address defAddr = null;
 				int addrType = storage.getFirstVarnode().getAddress().getAddressSpace().getType();
-				if (addrType != AddressSpace.TYPE_STACK && addrType != AddressSpace.TYPE_RAM) {
+				if (addrType != AddressSpace.TYPE_RAM) {
 					defAddr = dbFunction.getEntryPoint().addWrap(local.getFirstUseOffset());
 				}
 				sym = newMappedSymbol(id, name, dt, storage, defAddr, -1);
@@ -574,10 +574,7 @@ public class LocalSymbolMap {
 
 		public MappedVarKey(Address addr, Address pcad) {
 			this.addr = addr;
-			if (!addr.isStackAddress()) {
-				// first use not supported for stack
-				pcaddr = pcad;
-			}
+			pcaddr = pcad;
 		}
 
 		public MappedVarKey(VariableStorage store, Address pcad) {
@@ -585,10 +582,7 @@ public class LocalSymbolMap {
 
 			if (first != null) {
 				addr = first.getAddress();
-				if (!addr.isStackAddress()) {
-					// first use not supported for stack
-					pcaddr = pcad;
-				}
+				pcaddr = pcad;
 			}
 			else {
 				// Hack: first can come back as null if something has gone wrong, such as a 
