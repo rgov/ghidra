@@ -935,11 +935,6 @@ public class FunctionDB extends DatabaseObject implements Function {
 
 			VariableStorage storage = var.getVariableStorage();
 			int firstUseOffset = var.getFirstUseOffset();
-			if (var.hasStackStorage() && firstUseOffset != 0) {
-				Msg.info(this, "WARNING! Stack variable firstUseOffset forced to 0 for function " +
-					this + " at " + storage);
-				firstUseOffset = 0;
-			}
 
 			// Check for duplicate storage address
 			VariableDB v = null;

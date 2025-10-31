@@ -217,9 +217,6 @@ public class LocalVariableImpl extends VariableImpl implements LocalVariable {
 		super(name, dataType, storage, storageAddr, stackOffset, register, force, program,
 			sourceType);
 		this.firstUseOffset = firstUseOffset;
-		if (hasStackStorage() && firstUseOffset != 0) {
-			throw new InvalidInputException("Stack-based variable must have firstUseOffset of 0");
-		}
 	}
 
 	@Override
