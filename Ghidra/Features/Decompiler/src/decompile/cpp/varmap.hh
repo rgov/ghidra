@@ -110,11 +110,21 @@ private:
   uint4 flags;		///< Additional boolean properties of this range
   RangeType rangeType;	///< The type of range
   int4 highind;		///< Minimum upper bound on the array index (if \b this is \e open)
+  bool hasUseRange;	///< Does this hint track a use range
+  Address useStart;	///< Earliest code address where this range is observed
+  Address useEnd;	///< Latest code address where this range is observed
 public:
-  RangeHint(void) {}	///< Uninitialized constructor
+  RangeHint(void) : start(0), size(0), sstart(0), type((Datatype *)0), flags(0),
+    rangeType(fixed), highind(-1), hasUseRange(false), useStart(), useEnd() {}	///< Uninitialized constructor
   RangeHint(uintb st,int4 sz,intb sst,Datatype *ct,uint4 fl,RangeType rt,int4 hi) {
-    start=st; size=sz; sstart=sst; type=ct; flags=fl; rangeType = rt; highind=hi; }	///< Initialized constructor
+    start=st; size=sz; sstart=sst; type=ct; flags=fl; rangeType = rt; highind=hi;
+    hasUseRange = false; useStart = Address(); useEnd = Address(); }	///< Initialized constructor
   bool isTypeLock(void) const { return ((flags & typelock)!=0); }	///< Is the data-type for \b this range locked
+  bool hasUseLimit(void) const { return hasUseRange; }	///< Has a use range been recorded
+  const Address &getUseStart(void) const { return useStart; }	///< Get earliest observed use address
+  const Address &getUseEnd(void) const { return useEnd; }	///< Get latest observed use address
+  void noteUsepoint(const Address &usepoint);	///< Record a single usepoint for this range
+  void noteUseRange(const Address &start,const Address &end);	///< Record a range of usepoints
   bool isConstAbsorbable(const RangeHint *b) const;	///< Can another range by absorbed into \b this as a constant
   bool reconcile(const RangeHint *b) const;
   bool contain(const RangeHint *b) const;
@@ -179,8 +189,10 @@ class MapState {
   Datatype *defaultType;		///< The default data-type to use for RangeHints
   AliasChecker checker;			///< A collection of pointer Varnodes into our address space
   void addGuard(const LoadGuard &guard,OpCode opc,TypeFactory *typeFactory);	///< Add LoadGuard record as a hint to the collection
-  void addRange(uintb st,Datatype *ct,uint4 fl,RangeHint::RangeType rt,int4 hi);	///< Add a hint to the collection
-  void addFixedType(uintb start,Datatype *ct,uint4 flags,TypeFactory *types);	///< Add a fixed reference to a specific data-type
+  void addRange(uintb st,Datatype *ct,uint4 fl,RangeHint::RangeType rt,int4 hi,
+                const Address &useStart=Address(),const Address &useEnd=Address());	///< Add a hint to the collection
+  void addFixedType(uintb start,Datatype *ct,uint4 flags,TypeFactory *types,
+                    const Address &useStart=Address(),const Address &useEnd=Address());	///< Add a fixed reference to a specific data-type
   void reconcileDatatypes(void);	///< Decide on data-type for RangeHints at the same address
   static bool isReadActive(Varnode *vn);	///< Is the given Varnode read by an active operation
 public:

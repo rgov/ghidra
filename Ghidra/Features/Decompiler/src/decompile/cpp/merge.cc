@@ -600,6 +600,71 @@ void Merge::unifyAddress(VarnodeLocSet::const_iterator startiter,VarnodeLocSet::
     eliminateIntersect(isectlist[i],blocksort);
 }
 
+SymbolEntry *Merge::resolveSymbolEntry(Varnode *vn,const Address &usepoint,bool isStack) const
+
+{
+  if (!isStack) return (SymbolEntry *)0;
+  if (vn == (Varnode *)0) return (SymbolEntry *)0;
+  if (usepoint.isInvalid()) return (SymbolEntry *)0;
+
+  uint4 tmpFlags = 0;
+  return data.getScopeLocal()->queryProperties(vn->getAddr(), vn->getSize(), usepoint, tmpFlags);
+}
+
+bool Merge::checkLifetimeCompatibility(Varnode *vn1,Varnode *vn2,bool isStack)
+
+{
+  if (!isStack) return true;
+  Address usepoint1;
+  bool hasUsepoint1 = false;
+  if (vn1->isInput()) {
+    usepoint1 = data.getAddress();
+    hasUsepoint1 = true;
+  }
+  else if (vn1->isWritten()) {
+    usepoint1 = vn1->getDef()->getAddr();
+    hasUsepoint1 = true;
+  }
+
+  Address usepoint2;
+  bool hasUsepoint2 = false;
+  if (vn2->isInput()) {
+    usepoint2 = data.getAddress();
+    hasUsepoint2 = true;
+  }
+  else if (vn2->isWritten()) {
+    usepoint2 = vn2->getDef()->getAddr();
+    hasUsepoint2 = true;
+  }
+
+  SymbolEntry *entry1 = vn1->getSymbolEntry();
+  SymbolEntry *entry2 = vn2->getSymbolEntry();
+
+  if (entry1 == (SymbolEntry *)0 && hasUsepoint1)
+    entry1 = resolveSymbolEntry(vn1,usepoint1,isStack);
+  if (entry2 == (SymbolEntry *)0 && hasUsepoint2)
+    entry2 = resolveSymbolEntry(vn2,usepoint2,isStack);
+
+  if (entry1 == (SymbolEntry *)0 || entry2 == (SymbolEntry *)0)
+    return true;
+
+  const Address &firstUse1 = entry1->getFirstUseAddress();
+  const Address &firstUse2 = entry2->getFirstUseAddress();
+
+  if (firstUse1.isInvalid() || firstUse2.isInvalid())
+    return true;
+
+  if (!hasUsepoint1 || !hasUsepoint2)
+    return true;
+
+  if (usepoint1 < firstUse2 && !(usepoint2 < firstUse2))
+    return false;
+  if (usepoint2 < firstUse1 && !(usepoint1 < firstUse1))
+    return false;
+
+  return true;
+}
+
 /// \brief Force the merge of \e address \e tried Varnodes
 ///
 /// For each set of address tied Varnodes with the same size and storage address, merge
@@ -618,6 +683,7 @@ void Merge::mergeAddrTied(void)
       startiter = data.endLoc(spc);	// Skip over the whole space
       continue;
     }
+    bool isStack = (type == IPTR_SPACEBASE);
     VarnodeLocSet::const_iterator finaliter = data.endLoc(spc);
     while(startiter != finaliter) {
       Varnode *vn = *startiter;
@@ -631,14 +697,29 @@ void Merge::mergeAddrTied(void)
       if ((flags & Varnode::addrtied) != 0) {
 	unifyAddress(startiter,bounds[max]);
 	for(int4 i=0;i<max;i+=2) {			// Skip last iterator
-	  mergeRangeMust(bounds[i],bounds[i+1]);
+	  bool canMerge = true;
+	  if (isStack) {
+	    Varnode *firstVn = *bounds[i];
+	    for(VarnodeLocSet::const_iterator iter=bounds[i]; iter!=bounds[i+1]; ++iter) {
+	      Varnode *curVn = *iter;
+	      if (curVn->isFree()) continue;
+	      if (!checkLifetimeCompatibility(firstVn,curVn,isStack)) {
+		canMerge = false;
+		break;
+	      }
+	    }
+	  }
+	  if (canMerge)
+	    mergeRangeMust(bounds[i],bounds[i+1]);
 	}
 	if (max > 2) {
 	  Varnode *vn1 = *bounds[0];
 	  for(int4 i=2;i<max;i+=2) {
 	    Varnode *vn2 = *bounds[i];
-	    int4 off = (int4)(vn2->getOffset() - vn1->getOffset());
-	    vn2->getHigh()->groupWith(off, vn1->getHigh());
+	    if (!isStack || checkLifetimeCompatibility(vn1,vn2,isStack)) {
+	      int4 off = (int4)(vn2->getOffset() - vn1->getOffset());
+	      vn2->getHigh()->groupWith(off, vn1->getHigh());
+	    }
 	  }
 	}
       }

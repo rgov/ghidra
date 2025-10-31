@@ -52,6 +52,46 @@ bool RangeHint::isConstAbsorbable(const RangeHint *b) const
   return true;
 }
 
+void RangeHint::noteUsepoint(const Address &usepoint)
+
+{
+  if (usepoint.isInvalid()) return;
+  if (!hasUseRange) {
+    useStart = usepoint;
+    uintb highest = usepoint.getSpace()->getHighest();
+    useEnd = Address(usepoint.getSpace(), highest);
+    hasUseRange = true;
+    return;
+  }
+  if (usepoint < useStart)
+    useStart = usepoint;
+  if (useEnd.isInvalid() || useEnd.getSpace() != usepoint.getSpace() || useEnd < usepoint) {
+    uintb highest = usepoint.getSpace()->getHighest();
+    useEnd = Address(usepoint.getSpace(), highest);
+  }
+}
+
+void RangeHint::noteUseRange(const Address &start,const Address &end)
+
+{
+  if (start.isInvalid()) return;
+  Address resolvedEnd = end;
+  if (resolvedEnd.isInvalid()) {
+    uintb highest = start.getSpace()->getHighest();
+    resolvedEnd = Address(start.getSpace(), highest);
+  }
+  if (!hasUseRange) {
+    useStart = start;
+    useEnd = resolvedEnd;
+    hasUseRange = true;
+    return;
+  }
+  if (start < useStart)
+    useStart = start;
+  if (useEnd.isInvalid() || useEnd < resolvedEnd)
+    useEnd = resolvedEnd;
+}
+
 /// \brief Can the given intersecting RangeHint coexist with \b this at their given offsets
 ///
 /// Determine if the data-type information in the two ranges \e line \e up
@@ -245,6 +285,8 @@ void RangeHint::absorb(RangeHint *b)
   if ((flags & copy_constant)!=0 && (b->flags & copy_constant)==0) {
     flags ^= copy_constant;
   }
+  if (b->hasUseRange)
+    noteUseRange(b->useStart, b->useEnd);
 }
 
 /// Given that \b this and the other RangeHint intersect, redefine \b this so that it
@@ -293,6 +335,11 @@ bool RangeHint::merge(RangeHint *b,AddrSpace *space,TypeFactory *typeFactory)
     rangeType = b->rangeType;
     highind = b->highind;
     size = b->size;
+    hasUseRange = b->hasUseRange;
+    if (hasUseRange) {
+      useStart = b->useStart;
+      useEnd = b->useEnd;
+    }
     absorb(&copyRange);
   }
   else if (resType == 2) {
@@ -309,6 +356,8 @@ bool RangeHint::merge(RangeHint *b,AddrSpace *space,TypeFactory *typeFactory)
     type = typeFactory->getBase(size,TYPE_UNKNOWN);
     flags = 0;
     highind = -1;
+    if (b->hasUseRange)
+      noteUseRange(b->useStart, b->useEnd);
     return false;
   }
   return false;
@@ -623,8 +672,19 @@ void ScopeLocal::createEntry(const RangeHint &a)
   int4 num = a.size/ct->getAlignSize();
   if (num>1)
     ct = glb->types->getTypeArray(num,ct);
-
-  addSymbol("",ct,addr,usepoint);
+  if (a.hasUseLimit())
+    usepoint = a.getUseStart();
+  SymbolEntry *entry = addSymbol("",ct,addr,usepoint);
+  if (a.hasUseLimit()) {
+    RangeList limit;
+    const Address &rangeStart = a.getUseStart();
+    Address rangeEnd = a.getUseEnd();
+    AddrSpace *codeSpace = rangeStart.getSpace();
+    uintb startOff = rangeStart.getOffset();
+    uintb endOff = rangeEnd.isInvalid() ? codeSpace->getHighest() : rangeEnd.getOffset();
+    limit.insertRange(codeSpace,startOff,endOff);
+    entry->setUseLimit(limit);
+  }
 }
 
 /// Set up basic offset boundaries for what constitutes a local variable
@@ -893,7 +953,8 @@ MapState::~MapState(void)
 /// \param fl is additional boolean properties
 /// \param rt is the type of the hint
 /// \param hi is the biggest guaranteed index for \e open range hints
-void MapState::addRange(uintb st,Datatype *ct,uint4 fl,RangeHint::RangeType rt,int4 hi)
+void MapState::addRange(uintb st,Datatype *ct,uint4 fl,RangeHint::RangeType rt,int4 hi,
+                        const Address &useStart,const Address &useEnd)
 
 {
   if ((ct == (Datatype *)0)||(ct->getSize()==0)) // Must have a real type
@@ -905,6 +966,8 @@ void MapState::addRange(uintb st,Datatype *ct,uint4 fl,RangeHint::RangeType rt,i
   sst = sign_extend(sst,spaceid->getAddrSize()*8-1);
   sst = (intb)AddrSpace::addressToByte(sst,spaceid->getWordSize());
   RangeHint *newRange = new RangeHint(st,sz,sst,ct,fl,rt,hi);
+  if (!useStart.isInvalid() || !useEnd.isInvalid())
+    newRange->noteUseRange(useStart,useEnd);
   maplist.push_back(newRange);
 #ifdef OPACTION_DEBUG
   if (debugon) {
@@ -923,35 +986,36 @@ void MapState::addRange(uintb st,Datatype *ct,uint4 fl,RangeHint::RangeType rt,i
 /// \param ct is the data-type
 /// \param flags indicates any boolean properties applied to the range
 /// \param types is the TypeFactory used to construct unknown data-types
-void MapState::addFixedType(uintb start,Datatype *ct,uint4 flags,TypeFactory *types)
+void MapState::addFixedType(uintb start,Datatype *ct,uint4 flags,TypeFactory *types,
+                            const Address &useStart,const Address &useEnd)
 
 {
   if (ct->getMetatype() == TYPE_PARTIALSTRUCT) {
     TypePartialStruct *tps = (TypePartialStruct *)ct;
     ct = tps->getParent();
     if (ct->getMetatype() == TYPE_STRUCT && tps->getOffset() == 0) {	// If initial fields of TYPE_STRUCT are moved here
-	addRange(start,ct,0,RangeHint::open,-1);	// Treat as an open reference
+	addRange(start,ct,0,RangeHint::open,-1,useStart,useEnd);	// Treat as an open reference
     }
     else if (ct->getMetatype() == TYPE_ARRAY) {	// If elements of an array are moved here
 	ct = ((TypeArray *)ct)->getBase();
 	if (ct->getMetatype() != TYPE_UNKNOWN)
-	  addRange(start,ct,0,RangeHint::open,-1);	// Treat as an open reference
+	  addRange(start,ct,0,RangeHint::open,-1,useStart,useEnd);	// Treat as an open reference
     }
     // If the Varnode is a constant COPY, generate a fixed reference as well
     if (flags != 0) {
 	ct = types->getBase(tps->getSize(), TYPE_UNKNOWN);
-	addRange(start,ct,flags,RangeHint::fixed,-1);
+	addRange(start,ct,flags,RangeHint::fixed,-1,useStart,useEnd);
     }
   }
   else if (ct->getMetatype() == TYPE_PARTIALUNION) {
     TypePartialUnion *tpu = (TypePartialUnion *)ct;
     if (tpu->getOffset() == 0) {	// If the initial fields of TYPE_UNION are moved here
 	ct = tpu->getParentUnion();
-	addRange(start,ct,0,RangeHint::open,-1);	// Treat as an open reference
+	addRange(start,ct,0,RangeHint::open,-1,useStart,useEnd);	// Treat as an open reference
     }
   }
   else {
-    addRange(start,ct,flags,RangeHint::fixed,-1);
+    addRange(start,ct,flags,RangeHint::fixed,-1,useStart,useEnd);
   }
 }
 
@@ -1054,7 +1118,19 @@ void MapState::gatherSymbols(const EntryMap *rangemap)
     uintb start = (*riter).getAddr().getOffset();
     Datatype *ct = sym->getType();
     uint4 flags = sym->isTypeLocked() ? RangeHint::typelock : 0;
-    addRange(start,ct,flags,RangeHint::fixed,-1);
+    const RangeList &useLimit((*riter).getUseLimit());
+    const Range *rng = useLimit.getFirstRange();
+    Address firstUse;
+    Address lastUse;
+    if (rng != (const Range *)0) {
+      firstUse = rng->getFirstAddr();
+      lastUse = rng->getLastAddr();
+    }
+    else {
+      firstUse = (*riter).getFirstUseAddress();
+      lastUse = Address();
+    }
+    addRange(start,ct,flags,RangeHint::fixed,-1,firstUse,lastUse);
   }
 }
 
@@ -1135,9 +1211,10 @@ void MapState::gatherVarnodes(const Funcdata &fd)
 	// Do not force Varnode flags on the entry
 	// as the flags were inherited from the previous
 	// (now obsolete) entry
+    Address usepoint = vn->getUsePoint(fd);
     if (!vn->isWritten()) {
       if (isReadActive(vn))
-	addFixedType(vn->getOffset(), vn->getType(), 0, types);
+	addFixedType(vn->getOffset(), vn->getType(), 0, types, usepoint);
       continue;
     }
     PcodeOp *op = vn->getDef();
@@ -1146,7 +1223,7 @@ void MapState::gatherVarnodes(const Funcdata &fd)
       {
         Varnode *invn = op->getIn(0);
         if (vn->getAddr() != invn->getAddr() || isReadActive(vn)) {
-          addFixedType(vn->getOffset(), vn->getType(), 0, types);
+          addFixedType(vn->getOffset(), vn->getType(), 0, types, usepoint);
         }
         break;
       }
@@ -1159,7 +1236,7 @@ void MapState::gatherVarnodes(const Funcdata &fd)
             break;
         }
         if (i != op->numInput() || isReadActive(vn))
-          addFixedType(vn->getOffset(), vn->getType(), 0, types);
+          addFixedType(vn->getOffset(), vn->getType(), 0, types, usepoint);
         break;
       }
       case CPUI_PIECE:
@@ -1169,13 +1246,13 @@ void MapState::gatherVarnodes(const Funcdata &fd)
 	int4 slot = addr.isBigEndian() ? 0 : 1;
 	Varnode *inFirst = op->getIn(slot);
 	if (inFirst->getAddr() != addr)
-	  addFixedType(addr.getOffset(),inFirst->getType(), 0, types);
+	  addFixedType(addr.getOffset(),inFirst->getType(), 0, types, usepoint);
 	addr = addr + inFirst->getSize();
 	Varnode *inSecond = op->getIn(1-slot);
 	if (inSecond->getAddr() != addr)
-	  addFixedType(addr.getOffset(),inSecond->getType(), 0, types);
+	  addFixedType(addr.getOffset(),inSecond->getType(), 0, types, usepoint);
 	if (isReadActive(vn))
-	  addFixedType(vn->getOffset(),vn->getType(), 0, types);
+	  addFixedType(vn->getOffset(),vn->getType(), 0, types, usepoint);
 	break;
       }
       case CPUI_SUBPIECE:
@@ -1191,15 +1268,15 @@ void MapState::gatherVarnodes(const Funcdata &fd)
 	}
 	addr = addr + trunc;
 	if (addr != vn->getAddr() || isReadActive(vn)) {
-	  addFixedType(vn->getOffset(), vn->getType(), 0, types);
+	  addFixedType(vn->getOffset(), vn->getType(), 0, types, usepoint);
 	}
 	break;
       }
       case CPUI_COPY:
-        addFixedType(vn->getOffset(), vn->getType(), op->getIn(0)->isConstant() ? RangeHint::copy_constant : 0, types);
+        addFixedType(vn->getOffset(), vn->getType(), op->getIn(0)->isConstant() ? RangeHint::copy_constant : 0, types, usepoint);
         break;
        default:
-        addFixedType(vn->getOffset(), vn->getType(), 0, types);
+        addFixedType(vn->getOffset(), vn->getType(), 0, types, usepoint);
         break;
     }
   }

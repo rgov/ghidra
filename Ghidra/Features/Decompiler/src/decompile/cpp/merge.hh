@@ -109,6 +109,8 @@ class Merge {
   void mergeIndirect(PcodeOp *indop);
   void mergeLinear(vector<HighVariable *> &highvec);
   bool merge(HighVariable *high1,HighVariable *high2,bool isspeculative);
+  SymbolEntry *resolveSymbolEntry(Varnode *vn,const Address &usepoint,bool isStack) const;
+  bool checkLifetimeCompatibility(Varnode *vn1,Varnode *vn2,bool isStack);
   bool checkCopyPair(HighVariable *high,PcodeOp *domOp,PcodeOp *subOp);
   void buildDominantCopy(HighVariable *high,vector<PcodeOp *> &copy,int4 pos,int4 size);
   void markRedundantCopies(HighVariable *high,vector<PcodeOp *> &copy,int4 pos,int4 size);
