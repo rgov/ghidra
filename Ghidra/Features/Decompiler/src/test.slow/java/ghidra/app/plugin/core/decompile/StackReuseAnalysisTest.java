@@ -19,6 +19,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
+import java.util.Arrays;
 import java.util.Iterator;
 
 import org.junit.Assume;
@@ -52,9 +53,19 @@ import ghidra.program.model.symbol.Symbol;
 import ghidra.util.exception.DuplicateNameException;
 import ghidra.util.exception.InvalidInputException;
 
+/**
+ * Integration tests for stack variable lifetime splitting functionality.
+ *
+ * Tests the ability to manually create multiple stack variables at the same storage location
+ * with different lifetimes, and verify the decompiler correctly handles them based on whether
+ * their lifetimes overlap or are disjoint.
+ *
+ * NOTE: These tests use x64 architecture and may need adaptation for other architectures.
+ */
 public class StackReuseAnalysisTest extends AbstractDecompilerTest {
 	private static final String FUNC_ADDR = "0x100000";
 	private static final String DUMMY_ADDR = "0x100100";
+	private static final int STACK_OFFSET = -0x4;
 
 	private Program builtProgram;
 
@@ -117,8 +128,57 @@ public class StackReuseAnalysisTest extends AbstractDecompilerTest {
 			formatStackLocals(highFunction), 1, count);
 	}
 
+	/**
+	 * Test that variables with overlapping lifetimes at the same storage location
+	 * are correctly merged by the decompiler, even if the user created them as separate
+	 * variables in the database.
+	 *
+	 * If two variables have overlapping lifetimes at the same location, they must
+	 * represent the same underlying data, so the decompiler should merge them.
+	 */
 	@Test
-	public void isolatingSecondStoreCreatesNewStackSymbol() throws Exception {
+	public void overlappingLifetimesMergeToOneSymbol() throws Exception {
+		// Get baseline
+		decompile(FUNC_ADDR);
+		HighFunction highFunction = getHighFunction();
+		Assume.assumeTrue("Native decompiler not available", highFunction != null);
+
+		HighSymbol baselineSymbol = findPrimaryStackSymbol(highFunction);
+		assertNotNull("Should locate primary stack symbol", baselineSymbol);
+		VariableStorage storage = getStorage(baselineSymbol);
+		DataType dataType = chooseLockedType(getCurrentFunction(), baselineSymbol.getDataType());
+
+		// Create two variables with OVERLAPPING lifetimes (both start at 0)
+		Function function = getCurrentFunction();
+		createTwoVariablesAtSameStorage(function, storage, dataType,
+			"var_overlap1", "var_overlap2", 0, 0);
+
+		// Re-decompile - should merge back to one symbol since lifetimes overlap
+		decompile(FUNC_ADDR);
+		highFunction = getHighFunction();
+		Assume.assumeTrue("Native decompiler still available", highFunction != null);
+
+		int count = countStackLocals(highFunction);
+		assertEquals(
+			"Overlapping lifetimes should merge to one variable: " +
+				formatStackLocals(highFunction),
+			1, count);
+	}
+
+	/**
+	 * Test that when a user manually splits a stack variable into two variables with
+	 * disjoint (non-overlapping) lifetimes, the decompiler respects this and produces
+	 * two separate symbols in its output.
+	 *
+	 * This tests the case where:
+	 *   var1: lifetime from offset 0 to X (first MOV and CALL)
+	 *   var2: lifetime from offset X to end (second MOV and CALL)
+	 *
+	 * These lifetimes don't overlap, so they should remain as separate variables.
+	 */
+	@Test
+	public void disjointLifetimesProduceSeparateSymbols() throws Exception {
+		// Get baseline - should be one variable before split
 		decompile(FUNC_ADDR);
 		HighFunction highFunction = getHighFunction();
 		Assume.assumeTrue("Native decompiler not available", highFunction != null);
@@ -126,24 +186,19 @@ public class StackReuseAnalysisTest extends AbstractDecompilerTest {
 		int baselineCount = countStackLocals(highFunction);
 		assertEquals("Baseline should have one stack local", 1, baselineCount);
 
+		// Extract information about the stack variable
 		HighSymbol baselineSymbol = findPrimaryStackSymbol(highFunction);
 		assertNotNull("Should locate primary stack symbol", baselineSymbol);
-		SymbolEntry entry = baselineSymbol.getFirstWholeMap();
-		assertNotNull("Stack symbol should have storage information", entry);
-		MappedEntry mappedEntry = (entry instanceof MappedEntry) ? (MappedEntry) entry : null;
-		assertNotNull("Expected a mapped entry for stack symbol", mappedEntry);
-		VariableStorage storage = mappedEntry.getStorage();
-		String baseName = baselineSymbol.getName();
-		String firstName = "user_" + baseName;
-		String secondName = firstName + "_split";
+		VariableStorage storage = getStorage(baselineSymbol);
+		DataType dataType = chooseLockedType(getCurrentFunction(), baselineSymbol.getDataType());
 
+		// Create two variables with disjoint lifetimes at the same storage location
 		Function function = getCurrentFunction();
-		assertNotNull("Function should exist", function);
 		int splitOffset = computeSecondStoreOffset(function);
-		DataType lockedType = chooseLockedType(function, baselineSymbol.getDataType());
-		splitStackLifetime(function, storage, lockedType, firstName, secondName, splitOffset);
+		createTwoVariablesAtSameStorage(function, storage, dataType,
+			"var_first", "var_second", 0, splitOffset);
 
-		decompile(DUMMY_ADDR);
+		// Re-decompile and verify we now have two distinct stack locals
 		decompile(FUNC_ADDR);
 		highFunction = getHighFunction();
 		Assume.assumeTrue("Native decompiler still available", highFunction != null);
@@ -153,7 +208,7 @@ public class StackReuseAnalysisTest extends AbstractDecompilerTest {
 			"After splitting lifetime, should have two distinct stack locals: " +
 				formatStackLocals(highFunction),
 			2, splitCount);
-		assertStackSplit(getCurrentFunction(), storage, splitOffset);
+		assertStackSplit(function, storage, 0, splitOffset);
 	}
 
 	private int computeSecondStoreOffset(Function function) {
@@ -172,6 +227,9 @@ public class StackReuseAnalysisTest extends AbstractDecompilerTest {
 		throw new AssertionError("Unable to locate second stack store");
 	}
 
+	/**
+	 * Check if an instruction writes to the primary stack slot used in the test (RBP + STACK_OFFSET)
+	 */
 	private boolean writesPrimaryStackSlot(Instruction instruction) {
 		if (!"MOV".equals(instruction.getMnemonicString())) {
 			return false;
@@ -182,7 +240,7 @@ public class StackReuseAnalysisTest extends AbstractDecompilerTest {
 			if (obj instanceof Register reg && "RBP".equalsIgnoreCase(reg.getName())) {
 				hasBase = true;
 			}
-			if (obj instanceof Scalar scalar && scalar.getSignedValue() == -0x4) {
+			if (obj instanceof Scalar scalar && scalar.getSignedValue() == STACK_OFFSET) {
 				hasOffset = true;
 			}
 		}
@@ -209,6 +267,14 @@ public class StackReuseAnalysisTest extends AbstractDecompilerTest {
 		return null;
 	}
 
+	private VariableStorage getStorage(HighSymbol symbol) {
+		SymbolEntry entry = symbol.getFirstWholeMap();
+		assertNotNull("Stack symbol should have storage information", entry);
+		MappedEntry mappedEntry = (entry instanceof MappedEntry) ? (MappedEntry) entry : null;
+		assertNotNull("Expected a mapped entry for stack symbol", mappedEntry);
+		return mappedEntry.getStorage();
+	}
+
 	private int countStackLocals(HighFunction highFunction) {
 		Iterator<HighSymbol> symbols = highFunction.getLocalSymbolMap().getSymbols();
 		int count = 0;
@@ -230,54 +296,45 @@ public class StackReuseAnalysisTest extends AbstractDecompilerTest {
 		return count;
 	}
 
-	private void splitStackLifetime(Function function, VariableStorage storage, DataType dataType,
-			String firstName, String secondName, int newFirstUseOffset) {
-		final int canonicalFirstUse = 0;
+	/**
+	 * Create two local variables at the same storage location with different first-use offsets.
+	 * This simulates a user manually isolating stack slot reuse.
+	 */
+	private void createTwoVariablesAtSameStorage(Function function, VariableStorage storage,
+			DataType dataType, String firstName, String secondName,
+			int firstUseOffset1, int firstUseOffset2) {
 		modifyProgram(p -> {
 			try {
-				LocalVariable retained = null;
-				for (Variable var : function.getLocalVariables()) {
-					if (!var.getVariableStorage().equals(storage)) {
-						continue;
-					}
-					if (retained == null && var instanceof LocalVariable localVar) {
-						retained = localVar;
-						continue;
-					}
-					Symbol symbol = var.getSymbol();
-					if (symbol != null) {
-						symbol.delete();
-					}
-					else {
-						function.removeVariable(var);
-					}
+				// Remove any existing variables at this storage
+				Arrays.stream(function.getLocalVariables())
+					.filter(var -> var.getVariableStorage().equals(storage))
+					.forEach(var -> {
+						try {
+							function.removeVariable(var);
+						}
+						catch (Exception e) {
+							// Ignore
+						}
+					});
+
+				// Create first variable
+				LocalVariableImpl first =
+					new LocalVariableImpl(firstName, firstUseOffset1, dataType, storage, p);
+				Variable addedFirst = function.addLocalVariable(first, SourceType.USER_DEFINED);
+				if (addedFirst instanceof LocalVariable localFirst) {
+					localFirst.setFirstUseOffset(firstUseOffset1);
 				}
 
-				SourceType source = SourceType.USER_DEFINED;
-				if (retained == null) {
-					LocalVariableImpl first =
-						new LocalVariableImpl(firstName, canonicalFirstUse, dataType, storage, p);
-					Variable addedFirst = function.addLocalVariable(first, source);
-					if (addedFirst instanceof LocalVariable localFirst) {
-						retained = localFirst;
-					}
-				}
-				if (retained != null) {
-					retained.setName(firstName, source);
-					retained.setDataType(dataType, source);
-					retained.setFirstUseOffset(canonicalFirstUse);
-				}
-
+				// Create second variable
 				LocalVariableImpl second =
-					new LocalVariableImpl(secondName, canonicalFirstUse, dataType, storage, p);
-				second.setFirstUseOffset(newFirstUseOffset);
-				Variable addedSecond = function.addLocalVariable(second, source);
+					new LocalVariableImpl(secondName, firstUseOffset2, dataType, storage, p);
+				Variable addedSecond = function.addLocalVariable(second, SourceType.USER_DEFINED);
 				if (addedSecond instanceof LocalVariable localSecond) {
-					localSecond.setFirstUseOffset(newFirstUseOffset);
+					localSecond.setFirstUseOffset(firstUseOffset2);
 				}
 			}
 			catch (DuplicateNameException | InvalidInputException e) {
-				throw new AssertionError("Unable to split stack variable: " + e.getMessage(), e);
+				throw new AssertionError("Unable to create variables: " + e.getMessage(), e);
 			}
 		});
 	}
@@ -295,10 +352,15 @@ public class StackReuseAnalysisTest extends AbstractDecompilerTest {
 		return fallback != null ? fallback : Undefined.getUndefinedDataType(1);
 	}
 
-	private void assertStackSplit(Function function, VariableStorage storage, int splitOffset) {
+	/**
+	 * Assert that the function has exactly two variables at the given storage with the
+	 * specified first-use offsets.
+	 */
+	private void assertStackSplit(Function function, VariableStorage storage,
+			int expectedOffset1, int expectedOffset2) {
 		int matches = 0;
-		boolean hasZero = false;
-		boolean hasSplit = false;
+		boolean hasOffset1 = false;
+		boolean hasOffset2 = false;
 		for (Variable var : function.getLocalVariables()) {
 			if (!var.isStackVariable()) {
 				continue;
@@ -308,16 +370,17 @@ public class StackReuseAnalysisTest extends AbstractDecompilerTest {
 			}
 			matches++;
 			int firstUse = var.getFirstUseOffset();
-			if (firstUse == 0) {
-				hasZero = true;
+			if (firstUse == expectedOffset1) {
+				hasOffset1 = true;
 			}
-			if (firstUse == splitOffset) {
-				hasSplit = true;
+			if (firstUse == expectedOffset2) {
+				hasOffset2 = true;
 			}
 		}
-		if (matches != 2 || !hasZero || !hasSplit) {
-			throw new AssertionError(
-				"Expected split locals with firstUse offsets 0 and " + splitOffset);
+		if (matches != 2 || !hasOffset1 || !hasOffset2) {
+			throw new AssertionError(String.format(
+				"Expected 2 locals with firstUse offsets %d and %d, found %d variables",
+				expectedOffset1, expectedOffset2, matches));
 		}
 	}
 
